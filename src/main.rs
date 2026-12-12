@@ -267,16 +267,31 @@ fn download_mod(name: &str, version: &str, file_name: &str, output: &Path) -> Re
     let resp = ureq::get(&url)
         .call()
         .with_context(|| format!("downloading {}", url))?;
+    let total: Option<u64> = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok());
     let mut reader = resp.into_body().into_reader();
     let mut file = fs::File::create(&dest)
         .with_context(|| format!("creating {}", dest.display()))?;
     let mut buf = [0u8; 8192];
+    let mut done: u64 = 0;
     loop {
         let n = reader.read(&mut buf).context("reading download stream")?;
         if n == 0 {
             break;
         }
         file.write_all(&buf[..n]).context("writing file")?;
+        done += n as u64;
+        if let Some(t) = total {
+            let pct = (done as f64 / t as f64 * 100.0) as u64;
+            print!("\r  {} {}% ({}/{} bytes)", name, pct, done, t);
+            std::io::stdout().flush().ok();
+        }
+    }
+    if total.is_some() {
+        println!();
     }
     file.flush()?;
     Ok(())
