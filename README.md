@@ -53,7 +53,7 @@ Downloads Realistic Reactors with all required and optional deps:
 factorio-mod-downloader RealisticReactors --all
 ```
 
-factorio-mod-downloader Control your rods and Crastorio2:
+Downloads Control your rods and Crastorio2:
 ```
 factorio-mod-downloader https://mods.factorio.com/mod/control-your-rods/ Krastorio2
 ```
