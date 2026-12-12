@@ -49,7 +49,7 @@ fn main() -> Result<()> {
     fs::create_dir_all(&cli.output)
         .with_context(|| format!("creating output dir {}", cli.output.display()))?;
 
-    let mut mod_ids: Vec<String> = Vec::new();
+    let mut mod_ids: Vec<(String, String)> = Vec::new();
     for input in &cli.inputs {
         let path = Path::new(input);
         if path.is_file() {
@@ -59,7 +59,7 @@ fn main() -> Result<()> {
             if trimmed.starts_with('[') {
                 if let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed) {
                     for item in arr {
-                        mod_ids.push(parse_mod_id(&item));
+                        mod_ids.push(parse_input(&item));
                     }
                 } else {
                     for line in content.lines() {
@@ -67,7 +67,36 @@ fn main() -> Result<()> {
                         if line.is_empty() || line.starts_with('#') {
                             continue;
                         }
-                        mod_ids.push(parse_mod_id(line));
+                        mod_ids.push(parse_input(line));
+                    }
+                }
+            } else if trimmed.starts_with('{') {
+                #[derive(serde::Deserialize)]
+                struct ModEntry { name: String, enabled: Option<bool>, version: Option<String> }
+                #[derive(serde::Deserialize)]
+                struct ModList { mods: Vec<ModEntry> }
+                if let Ok(list) = serde_json::from_str::<ModList>(trimmed) {
+                    for m in list.mods {
+                        if m.enabled.unwrap_or(true) {
+                            let id = parse_mod_id(&m.name);
+                            if !id.is_empty() && id != "base" && id != "core" {
+                                let v = m.version.clone().unwrap_or_default();
+                                let constraint = if v.is_empty() || v.starts_with(|c: char| matches!(c, '>'|'<'|'='|'~')) {
+                                    v
+                                } else {
+                                    format!("={}", v)
+                                };
+                                mod_ids.push((id, constraint));
+                            }
+                        }
+                    }
+                } else {
+                    for line in content.lines() {
+                        let line = line.trim();
+                        if line.is_empty() || line.starts_with('#') {
+                            continue;
+                        }
+                        mod_ids.push(parse_input(line));
                     }
                 }
             } else {
@@ -76,13 +105,19 @@ fn main() -> Result<()> {
                     if line.is_empty() || line.starts_with('#') {
                         continue;
                     }
-                    mod_ids.push(parse_mod_id(line));
+                        mod_ids.push(parse_input(line));
                 }
             }
         } else {
-            mod_ids.push(parse_mod_id(input));
+            mod_ids.push(parse_input(input));
         }
     }
+
+    let dlc = ["quality", "space-age", "elevated-rails", "recycler"];
+    mod_ids.retain(|(id, _)| {
+        let n = id.as_str();
+        n != "base" && n != "core" && n != "base-graphics" && !dlc.contains(&n)
+    });
 
     if mod_ids.is_empty() {
         println!("No mods specified. Usage: factorio-mod-downloader <url|id|file> [...] [--output DIR]");
@@ -90,8 +125,8 @@ fn main() -> Result<()> {
     }
 
     let mut visited: HashSet<String> = HashSet::new();
-    let mut resolved: HashMap<String, (Release, Vec<String>)> = HashMap::new();
-    let mut queue: Vec<(String, String, bool)> = mod_ids.into_iter().map(|id| (id, String::new(), true)).collect();
+    let mut resolved: HashMap<String, (Release, Vec<String>, String)> = HashMap::new();
+    let mut queue: Vec<(String, String, bool)> = mod_ids.into_iter().map(|(id, c)| (id, c, true)).collect();
 
     while let Some((mod_id, constraint, include_optionals)) = queue.pop() {
         if visited.contains(&mod_id) {
@@ -106,6 +141,7 @@ fn main() -> Result<()> {
                 continue;
             }
         };
+        let latest_version = info.releases.iter().map(|r| r.version.clone()).max_by(|a,b| version_cmp(a,b)).unwrap_or_default();
         let release = match select_release(&info, &constraint) {
             Some(r) => r,
             None => {
@@ -126,7 +162,7 @@ fn main() -> Result<()> {
 
         let deps = release.info_json.dependencies.clone().unwrap_or_default();
         visited.insert(info.name.clone());
-        resolved.insert(info.name.clone(), (release, deps.clone()));
+        resolved.insert(info.name.clone(), (release, deps.clone(), latest_version));
 
         for dep in &deps {
             let dep = dep.trim();
@@ -164,7 +200,7 @@ fn main() -> Result<()> {
     if !cli.allow_conflict {
         let names: HashSet<String> = resolved.keys().cloned().collect();
         let mut conflicts: Vec<String> = Vec::new();
-        for (name, (_rel, deps)) in &resolved {
+        for (name, (_rel, deps, _latest)) in &resolved {
             for dep in deps {
                 let dep = dep.trim();
                 if !dep.starts_with('!') {
@@ -188,9 +224,13 @@ fn main() -> Result<()> {
 
     let mut downloaded: HashSet<String> = HashSet::new();
     let mut dlc_requires: Vec<(String, String)> = Vec::new();
-    for (name, (release, deps)) in &resolved {
+    let mut version_warnings: Vec<String> = Vec::new();
+    for (name, (release, deps, latest)) in &resolved {
         download_mod(name, &release.version, &release.file_name, &cli.output)?;
         downloaded.insert(name.clone());
+        if !latest.is_empty() && *latest != release.version {
+            version_warnings.push(format!("{} {} is not the latest (latest: {})", name, release.version, latest));
+        }
         for dep in deps {
             let (dep_name, _) = parse_dependency(dep);
             if dep_name == "quality" || dep_name == "space-age" || dep_name == "elevated-rails" || dep_name == "recycler" {
@@ -199,6 +239,13 @@ fn main() -> Result<()> {
                     dlc_requires.push((name.clone(), dep_name));
                 }
             }
+        }
+    }
+
+    if !version_warnings.is_empty() {
+        println!("\nVersion warnings:");
+        for w in &version_warnings {
+            println!("  {}", w);
         }
     }
 
@@ -230,6 +277,28 @@ fn parse_mod_id(input: &str) -> String {
         }
     }
     input.to_string()
+}
+
+fn parse_input(input: &str) -> (String, String) {
+    let input = input.trim();
+    let (base, ver) = if let Some(pos) = input.rfind('@') {
+        (&input[..pos], Some(&input[pos + 1..]))
+    } else {
+        (input, None)
+    };
+    let id = parse_mod_id(base);
+    let constraint = match ver {
+        Some(v) if !v.trim().is_empty() => {
+            let v = v.trim();
+            if v.starts_with(|c: char| matches!(c, '>' | '<' | '=' | '~')) {
+                v.to_string()
+            } else {
+                format!("={}", v)
+            }
+        }
+        _ => String::new(),
+    };
+    (id, constraint)
 }
 
 fn fetch_modinfo(mod_id: &str) -> Result<ModInfo> {
